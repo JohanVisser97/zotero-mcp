@@ -489,10 +489,19 @@ class LocalZoteroReader:
         giving up (#291, #265).
         """
         # 1. Zotero's own full-text cache — use it whenever present.
+        # only trust the cache when Zotero indexed the
+        # attachment completely. Zotero truncates its own index (default:
+        # 100 pages / 500k chars), so a truncated cache falls through to
+        # direct PDF extraction below; the truncated text is kept as a
+        # last-resort fallback if extraction fails or times out.
+        truncated_cache: str | None = None
         for key, _path, _ctype in self._iter_parent_attachments(item_id):
             cached = self._read_zotero_ft_cache(key)
             if cached:
-                return (cached, "zotero-cache")
+                if self._zotero_cache_is_complete(key):
+                    return (cached, "zotero-cache")
+                if truncated_cache is None:
+                    truncated_cache = cached
 
         best_pdf = None
         best_html = None
@@ -513,15 +522,53 @@ class LocalZoteroReader:
         # Prefer PDF, then HTML, then any extractable text file.
         target = best_pdf or best_html or best_other
         if not target:
-            return None
+            # better a truncated cache than nothing.
+            return (truncated_cache, "zotero-cache") if truncated_cache else None
         text = self._extract_text_from_file(target)
         if text == _EXTRACTION_TIMEOUT:
+            if truncated_cache:
+                return (truncated_cache, "zotero-cache")
             return (_EXTRACTION_TIMEOUT, "timeout")
         if not text:
-            return None
+            return (truncated_cache, "zotero-cache") if truncated_cache else None
+        # a scanned PDF can yield less text than Zotero's
+        # (truncated) index did — keep whichever text is longer.
+        if truncated_cache and len(truncated_cache) > len(text):
+            return (truncated_cache, "zotero-cache")
         # Determine source type
         source = "pdf" if target.suffix.lower() == ".pdf" else ("html" if target.suffix.lower() in {".html", ".htm"} else "file")
         return (text, source)
+
+    def _zotero_cache_is_complete(self, attachment_key: str) -> bool:
+        """whether Zotero fully indexed an attachment.
+
+        Zotero records per attachment how much of the file its own full-text
+        indexer covered (``fulltextItems``: indexedPages/totalPages for PDFs,
+        indexedChars/totalChars for text). Returns True when there is no
+        truncation record — missing rows count as complete so behaviour for
+        non-PDF attachments is unchanged.
+        """
+        try:
+            conn = self._get_connection()
+            row = conn.execute(
+                """
+                SELECT fi.indexedPages, fi.totalPages, fi.indexedChars, fi.totalChars
+                FROM items ai
+                JOIN fulltextItems fi ON fi.itemID = ai.itemID
+                WHERE ai.key = ?
+                """,
+                (attachment_key,),
+            ).fetchone()
+        except Exception:
+            return True
+        if not row:
+            return True
+        indexed_pages, total_pages, indexed_chars, total_chars = row
+        if total_pages and indexed_pages is not None and indexed_pages < total_pages:
+            return False
+        if total_chars and indexed_chars is not None and indexed_chars < total_chars:
+            return False
+        return True
 
     def close(self):
         """Close database connection."""
@@ -670,7 +717,7 @@ class LocalZoteroReader:
         rows = conn.execute("SELECT key FROM items").fetchall()
         return {row[0] for row in rows}
 
-    def get_items_with_text(self, limit: int | None = None, include_fulltext: bool = False, key_filter: str | None = None) -> list[ZoteroItem]:
+    def get_items_with_text(self, limit: int | None = None, include_fulltext: bool = False, key_filter: str | None = None, collection_keys: list[str] | None = None) -> list[ZoteroItem]:
         """
         Get all items with their text content for semantic search.
 
@@ -737,6 +784,24 @@ class LocalZoteroReader:
         """
 
         params = []
+        if collection_keys:
+            # restrict the semantic-search corpus to the
+            # configured Zotero collections, including all subcollections.
+            all_collection_ids = []
+            for ckey in collection_keys:
+                root = conn.execute("SELECT collectionID FROM collections WHERE key = ?", (ckey,)).fetchone()
+                if root:
+                    to_process = [root[0]]
+                    while to_process:
+                        cid = to_process.pop()
+                        all_collection_ids.append(cid)
+                        for sub in conn.execute("SELECT collectionID FROM collections WHERE parentCollectionID = ?", (cid,)).fetchall():
+                            to_process.append(sub[0])
+            if all_collection_ids:
+                placeholders = ','.join('?' * len(all_collection_ids))
+                query += f" AND i.itemID IN (SELECT DISTINCT itemID FROM collectionItems WHERE collectionID IN ({placeholders}))"
+                params.extend(all_collection_ids)
+
         if key_filter:
             query += " AND i.key = ?"
             params.append(key_filter)
